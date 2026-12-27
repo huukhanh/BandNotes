@@ -13,7 +13,8 @@ import {
   computeStorageStats,
   buildManifestItems,
   normalizeReaderBlocks,
-  classifyScreenMode
+  classifyScreenMode,
+  assetFileUri
 } from '../src/common/storeCore.js'
 
 test('decodeBase64ToUtf8 handles Vietnamese text and emojis accurately', () => {
@@ -105,4 +106,25 @@ test('classifyScreenMode distinguishes pill bands, rectangular watches, and circ
   assert.equal(classifyScreenMode({ windowWidth: 466, windowHeight: 466, screenShape: 'circle' }), 'circle')
   assert.equal(classifyScreenMode({ windowWidth: 480, windowHeight: 480 }), 'circle')
   assert.equal(classifyScreenMode(null), 'pill')
+})
+
+test('normalizeReaderBlocks supports LaTeX math PNG image blocks and text fallback', () => {
+  const doc = {
+    v: 2,
+    id: 'n_math',
+    b: [
+      { t: 'math', x: '∫_0^π sin x dx = 2', src: 'eq_a1b2c3d4e5f6', w: 260, h: 58 },
+      { t: 'math', x: 'E = mc²', src: '', w: 0, h: 0 }
+    ]
+  }
+  const blocks = normalizeReaderBlocks(doc)
+  assert.equal(blocks.length, 2)
+  assert.equal(blocks[0].t, 'math')
+  assert.equal(blocks[0].img, assetFileUri('eq_a1b2c3d4e5f6'))
+  assert.equal(blocks[0].w, 260)
+  assert.equal(blocks[0].h, 58)
+  assert.equal(blocks[0].wide, 1)
+  assert.equal(blocks[1].t, 'math')
+  assert.equal(blocks[1].img, '')
+  assert.equal(blocks[1].x, 'E = mc²')
 })

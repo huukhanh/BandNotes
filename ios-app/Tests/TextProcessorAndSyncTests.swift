@@ -142,5 +142,48 @@ final class TextProcessorAndSyncTests: XCTestCase {
         XCTAssertFalse(BandSyncEngine.supportsBlockMarkdown(version: "1.0.3"))
         XCTAssertTrue(BandSyncEngine.supportsBlockMarkdown(version: "1.1.0"))
         XCTAssertTrue(BandSyncEngine.supportsBlockMarkdown(version: "2.0.0"))
+
+        XCTAssertFalse(BandSyncEngine.supportsLatexImages(version: "1.3.0"))
+        XCTAssertTrue(BandSyncEngine.supportsLatexImages(version: "1.4.0"))
+        XCTAssertTrue(BandSyncEngine.supportsLatexImages(version: "2.0.0"))
+    }
+
+    func testHybridLatexClassificationAndDisplayMathBlocks() throws {
+        // Simple inline expressions stay Unicode text
+        XCTAssertFalse(TextProcessor.isComplexLatex("x^2 + 2x - 1 = 0"))
+        XCTAssertFalse(TextProcessor.isComplexLatex("\\Delta \\ge 0"))
+        XCTAssertFalse(TextProcessor.isComplexLatex("\\frac{1}{8}"))
+
+        // Complex formulas qualify for KaTeX PNG rendering
+        XCTAssertTrue(TextProcessor.isComplexLatex("x = \\frac{-b \\pm \\sqrt{\\Delta}}{2a}"))
+        XCTAssertTrue(TextProcessor.isComplexLatex("\\int_0^{\\pi} \\sin x\\,dx = 2"))
+        XCTAssertTrue(TextProcessor.isComplexLatex("\\begin{cases} x + y = 5 \\\\ 2x - y = 1 \\end{cases}"))
+
+        let md = """
+        # Giải tích 12
+        Với $\\Delta \\ge 0$, nghiệm là $x = \\frac{-b \\pm \\sqrt{\\Delta}}{2a}$.
+
+        $$
+        \\int_0^{\\pi} \\sin x\\,dx = 2
+        $$
+        """
+        let note = NoteItem(id: "n_math", title: "Toán 12", rawContent: md, renderMode: .markdown, renderLatexImages: true)
+        let prepared = TextProcessor.prepareForBand(note: note)
+
+        let mathBlocks = prepared.blocks.filter { $0.kind == .math }
+        XCTAssertEqual(mathBlocks.count, 2)
+        XCTAssertTrue(mathBlocks.allSatisfy { $0.assetId.hasPrefix("eq_") })
+
+        // Test JSON encoding with rendered dimensions vs legacy fallback
+        let dims = Dictionary(uniqueKeysWithValues: mathBlocks.map { ($0.assetId, (width: 240, height: 54)) })
+        let v14Data = TextProcessor.encodeBodyJSON(for: prepared, renderedDimensions: dims, allowMathImages: true)
+        let v14Obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: v14Data) as? [String: Any])
+        let v14Blocks = try XCTUnwrap(v14Obj["b"] as? [[String: Any]])
+        XCTAssertTrue(v14Blocks.contains(where: { ($0["t"] as? String) == "math" && ($0["w"] as? Int) == 240 }))
+
+        let fallbackData = TextProcessor.encodeBodyJSON(for: prepared, renderedDimensions: dims, allowMathImages: false)
+        let fallbackObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: fallbackData) as? [String: Any])
+        let fallbackBlocks = try XCTUnwrap(fallbackObj["b"] as? [[String: Any]])
+        XCTAssertFalse(fallbackBlocks.contains(where: { ($0["t"] as? String) == "math" }))
     }
 }

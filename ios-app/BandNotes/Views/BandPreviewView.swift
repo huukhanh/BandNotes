@@ -4,6 +4,7 @@ public struct BandPreviewView: View {
     public let note: NoteItem
     @State private var fontSize: BandFontSize = .medium
     @State private var showSafeAreaGuides: Bool = true
+    @State private var renderedMath: [String: RenderedLatexAsset] = [:]
 
     public init(note: NoteItem) {
         self.note = note
@@ -13,8 +14,19 @@ public struct BandPreviewView: View {
         TextProcessor.prepareForBand(note: note)
     }
 
+    private var mathBlocks: [BandBlock] {
+        prepared.blocks.filter { $0.kind == .math && !$0.latex.isEmpty }
+    }
+
+    private var totalPayloadBytes: Int {
+        let imgBytes = Set(mathBlocks.map(\.assetId)).reduce(0) { acc, id in
+            acc + (renderedMath[id]?.pngData.count ?? 0)
+        }
+        return prepared.bodyJsonData.count + imgBytes
+    }
+
     private var estimatedChunks: Int {
-        let b64Len = prepared.bodyJsonData.base64EncodedString().count
+        let b64Len = (totalPayloadBytes * 4 + 2) / 3
         return max(1, (b64Len + BandSyncEngine.chunkBase64Length - 1) / BandSyncEngine.chunkBase64Length)
     }
 
@@ -157,15 +169,29 @@ public struct BandPreviewView: View {
             }
 
             // Lightweight payload metrics
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 Label("\(prepared.blocks.count) khối", systemImage: "text.alignleft")
-                Label("\(prepared.bodyJsonData.count) B", systemImage: "internaldrive")
+                if !mathBlocks.isEmpty {
+                    Label("\(mathBlocks.count) LaTeX", systemImage: "function")
+                }
+                Label(totalPayloadBytes >= 1024 ? String(format: "%.1f KB", Double(totalPayloadBytes) / 1024.0) : "\(totalPayloadBytes) B", systemImage: "internaldrive")
                 Label(String(format: "~%.1fs BLE", estimatedSeconds), systemImage: "bolt.horizontal")
             }
             .font(.caption)
             .foregroundColor(.secondary)
         }
         .padding(.vertical, 8)
+        .task(id: prepared.contentHash) {
+            var updated = renderedMath
+            for block in mathBlocks {
+                if updated[block.assetId] == nil {
+                    if let asset = await LatexImageRenderer.shared.render(latex: block.latex, assetId: block.assetId) {
+                        updated[block.assetId] = asset
+                    }
+                }
+            }
+            renderedMath = updated
+        }
     }
 
     @ViewBuilder
@@ -287,6 +313,45 @@ public struct BandPreviewView: View {
                 .padding(8)
                 .background(Color(white: 0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+
+        case .math:
+            VStack(alignment: .leading, spacing: 3) {
+                if let asset = renderedMath[block.assetId], let uiImg = asset.uiImage {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Image(uiImage: uiImg)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: CGFloat(asset.width), height: CGFloat(asset.height))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .background(Color(red: 0x12 / 255.0, green: 0x13 / 255.0, blue: 0x18 / 255.0))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color(white: 0.22), lineWidth: 0.8)
+                    )
+
+                    if asset.width > 184 {
+                        Text("← Vuốt ngang xem công thức →")
+                            .font(.system(size: 10))
+                            .foregroundColor(.gray)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(block.text)
+                            .font(.system(size: max(12, base - 3), design: .monospaced))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Đang render LaTeX...")
+                            .font(.system(size: 9))
+                            .foregroundColor(.gray)
+                    }
+                    .padding(8)
+                    .background(Color(red: 0x12 / 255.0, green: 0x13 / 255.0, blue: 0x18 / 255.0))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
 
         case .table:
             VStack(alignment: .leading, spacing: 3) {

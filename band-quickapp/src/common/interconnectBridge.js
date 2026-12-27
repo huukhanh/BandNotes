@@ -4,18 +4,22 @@ import { decodeBase64ToUint8Array, utf8BytesToString } from './base64'
 import { buildManifestItems, computeStorageStats } from './storeCore'
 import {
   loadIndex,
+  loadAssetIndex,
   saveNoteDocument,
+  saveAssetBinary,
+  pruneAssets,
   updateNoteMeta,
   deleteNoteDocument,
   clearAllNotes,
   saveSyncStatus
 } from './noteStore'
 
-const APP_VERSION = '1.3.0'
+const APP_VERSION = '1.4.0'
 const _root = typeof globalThis !== 'undefined' ? globalThis : {}
 const _shared = _root.__bandnotesBridgeState || (_root.__bandnotesBridgeState = {
   conn: null,
   uploadSession: null,
+  assetSession: null,
   listeners: []
 })
 
@@ -94,14 +98,79 @@ function handleMessage(rawData) {
   }
 
   if (cmd === 'manifest_req') {
-    loadIndex().then(index => {
+    Promise.all([loadIndex(), loadAssetIndex()]).then(([index, assets]) => {
       saveSyncStatus({ connected: true, lastEvent: 'Đang đối chiếu...' })
       sendReply({
         cmd: 'manifest_res',
         version: APP_VERSION,
-        items: buildManifestItems(index)
+        items: buildManifestItems(index),
+        assets: assets || []
       })
       emitChange('status', { connected: true })
+    })
+    return
+  }
+
+  if (cmd === 'asset_start') {
+    const totalChunks = Math.max(0, Number(msg.totalChunks || 0))
+    _shared.assetSession = {
+      id: String(msg.id || '').replace(/[^a-zA-Z0-9_-]/g, ''),
+      totalBytes: Number(msg.totalBytes || 0),
+      totalChunks,
+      received: 0,
+      chunks: new Array(totalChunks)
+    }
+    saveSyncStatus({ connected: true, lastEvent: 'Đang nhận công thức LaTeX...' })
+    sendReply({ cmd: 'asset_ready', id: _shared.assetSession.id })
+    return
+  }
+
+  if (cmd === 'asset_chunk') {
+    const s = _shared.assetSession
+    if (!s || s.id !== String(msg.id || '').replace(/[^a-zA-Z0-9_-]/g, '')) return
+    const idx = Number(msg.index)
+    if (idx >= 0 && idx < s.totalChunks) {
+      if (s.chunks[idx] === undefined) s.received++
+      s.chunks[idx] = String(msg.data || '')
+      sendReply({ cmd: 'asset_chunk_ack', id: s.id, index: idx })
+    }
+    return
+  }
+
+  if (cmd === 'asset_commit') {
+    const reqId = String(msg.id || '').replace(/[^a-zA-Z0-9_-]/g, '')
+    if (!_shared.assetSession || _shared.assetSession.id !== reqId) {
+      sendReply({ cmd: 'asset_error', id: reqId, reason: 'no_session' })
+      return
+    }
+    const session = _shared.assetSession
+    _shared.assetSession = null
+
+    for (let i = 0; i < session.totalChunks; i++) {
+      if (typeof session.chunks[i] !== 'string') {
+        sendReply({ cmd: 'asset_error', id: session.id, reason: `missing_chunk_${i}` })
+        return
+      }
+    }
+
+    try {
+      const b64 = session.chunks.join('')
+      const rawBytes = decodeBase64ToUint8Array(b64)
+      saveAssetBinary(session.id, rawBytes).then(() => {
+        sendReply({ cmd: 'asset_done', id: session.id, bytes: rawBytes.byteLength })
+      }).catch(err => {
+        sendReply({ cmd: 'asset_error', id: session.id, reason: String(err.message || 'write_failed') })
+      })
+    } catch (e) {
+      sendReply({ cmd: 'asset_error', id: session.id, reason: 'decode_failed' })
+    }
+    return
+  }
+
+  if (cmd === 'asset_gc') {
+    const keep = Array.isArray(msg.keep) ? msg.keep : []
+    pruneAssets(keep).then(remaining => {
+      sendReply({ cmd: 'asset_gc_done', count: remaining.length })
     })
     return
   }
@@ -263,11 +332,13 @@ export function initInterconnect() {
     }
     conn.onclose = () => {
       _shared.uploadSession = null
+      _shared.assetSession = null
       saveSyncStatus({ connected: false, lastEvent: 'Đã ngắt kết nối' })
       emitChange('status', { connected: false })
     }
     conn.onerror = () => {
       _shared.uploadSession = null
+      _shared.assetSession = null
       saveSyncStatus({ connected: false, lastEvent: 'Lỗi kết nối BLE' })
       emitChange('status', { connected: false })
     }

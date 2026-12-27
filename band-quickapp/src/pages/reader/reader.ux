@@ -74,6 +74,19 @@
           <text class="code-text {{ codeTextClass }} {{ codeFontClass }}">{{ block.x }}</text>
         </div>
 
+        <!-- LaTeX Formula Image (KaTeX PNG with horizontal scroll + Unicode fallback) -->
+        <div class="math-wrap {{ blockWidthClass }}" if="{{ block.t === 'math' }}">
+          <scroll class="math-scroll {{ blockWidthClass }}" scroll-x="true" if="{{ block.img !== '' }}">
+            <div class="math-canvas" style="width: {{ block.w }}px; height: {{ block.h }}px;">
+              <image class="math-img" src="{{ block.img }}" style="width: {{ block.w }}px; height: {{ block.h }}px;"></image>
+            </div>
+          </scroll>
+          <text class="table-hint {{ blockWidthClass }}" if="{{ block.img !== '' && block.wide === 1 }}">← Vuốt ngang xem công thức →</text>
+          <div class="code-box {{ blockWidthClass }}" if="{{ block.img === '' }}">
+            <text class="code-text {{ codeTextClass }} {{ codeFontClass }}">{{ block.x }}</text>
+          </div>
+        </div>
+
         <!-- Horizontal-Scroll Markdown Table -->
         <div class="table-wrap {{ blockWidthClass }}" if="{{ block.t === 'table' }}">
           <scroll class="table-scroll {{ blockWidthClass }}" scroll-x="true">
@@ -543,6 +556,30 @@ export default {
 .code-text {
   color: #86efac;
   width: 160px;
+}
+
+/* LaTeX Math Image Container */
+.math-wrap {
+  width: 174px;
+  flex-direction: column;
+}
+
+.math-scroll {
+  width: 174px;
+  background-color: #121318;
+  border-radius: 8px;
+  border-width: 1px;
+  border-color: #27272a;
+}
+
+.math-canvas {
+  justify-content: center;
+  align-items: center;
+  background-color: #121318;
+}
+
+.math-img {
+  object-fit: contain;
 }
 
 /* Horizontal-Scroll Table */

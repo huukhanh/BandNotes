@@ -178,42 +178,200 @@ public enum TextProcessor {
         return chunks
     }
 
+    // MARK: - Hybrid LaTeX Classification & Deterministic Asset ID
+    public static func latexAssetID(for latex: String) -> String {
+        let normalized = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = MiWearCrypto.sha256(Data(("v1|" + normalized).utf8))
+        return "eq_" + MiWearCrypto.hexString(digest.prefix(6))
+    }
+
+    /// Returns true if a LaTeX expression benefits from KaTeX PNG rendering on the watch
+    /// (fractions with multi-char terms, roots, integrals, sums, limits, matrices, cases, accents, arrows).
+    /// Simple inline expressions like `$x^2$`, `$F_1$`, `$\Delta \ge 0$`, `$\frac{1}{8}$` stay inline Unicode.
+    public static func isComplexLatex(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+
+        // Always complex structural commands
+        let structuralTokens = [
+            "\\sqrt", "\\int", "\\iint", "\\iiint", "\\oint",
+            "\\sum", "\\prod", "\\lim", "\\begin{", "\\binom", "\\choose",
+            "\\over", "\\vec", "\\overrightarrow", "\\overline", "\\underline",
+            "\\xrightarrow", "\\xleftarrow", "\\overset", "\\underset", "\\stackrel",
+            "\\cfrac", "\\dfrac", "\\tfrac", "\\hat{", "\\bar{"
+        ]
+        for tok in structuralTokens where s.contains(tok) {
+            return true
+        }
+
+        // \frac{num}{den}: keep tiny numeric fractions like \frac{1}{8} inline,
+        // render algebraic or longer fractions like \frac{-b \pm \sqrt{\Delta}}{2a} or \frac{a+b}{c} as PNG
+        if let regex = try? NSRegularExpression(pattern: #"\\frac\{([^{}]+)\}\{([^{}]+)\}"#) {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            let matches = regex.matches(in: s, options: [], range: range)
+            if !matches.isEmpty {
+                for m in matches {
+                    guard let r1 = Range(m.range(at: 1), in: s),
+                          let r2 = Range(m.range(at: 2), in: s) else { continue }
+                    let num = String(s[r1]).trimmingCharacters(in: .whitespaces)
+                    let den = String(s[r2]).trimmingCharacters(in: .whitespaces)
+                    let numSimple = num.count <= 2 && num.allSatisfy(\.isNumber)
+                    let denSimple = den.count <= 2 && den.allSatisfy(\.isNumber)
+                    if !(numSimple && denSimple) {
+                        return true
+                    }
+                }
+            } else if s.contains("\\frac") {
+                // Nested \frac{...{...}...}{...}
+                return true
+            }
+        }
+
+        // Complex braced exponents/subscripts with operators or LaTeX commands
+        if matches(s, pattern: #"[\^_]\{[^{}]*([+\-*/=\\])[^{}]*\}"#) {
+            return true
+        }
+
+        return false
+    }
+
+    /// Extracts inline LaTeX formulas (`$...$` or `\(...\)`) from a single line that qualify as complex.
+    public static func extractComplexInlineLatex(from line: String) -> [String] {
+        var found: [String] = []
+        let patterns = [
+            #"\$\$([^$\n]+)\$\$"#,
+            #"(?<!\\)\$([^$\n]+)\$(?!\d)"#,
+            #"\\\((.+?)\\\)"#,
+            #"\\\[(.+?)\\\]"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            for m in regex.matches(in: line, options: [], range: range) {
+                guard m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: line) else { continue }
+                let expr = String(line[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if isComplexLatex(expr) && !found.contains(expr) {
+                    found.append(expr)
+                }
+            }
+        }
+        return found
+    }
+
+    private static func standaloneLatexExpression(from trimmed: String) -> (latex: String, isDisplay: Bool)? {
+        if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
+            let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty && !inner.contains("$$") { return (inner, true) }
+        }
+        if trimmed.hasPrefix("\\[") && trimmed.hasSuffix("\\]") && trimmed.count > 4 {
+            let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty { return (inner, true) }
+        }
+        if trimmed.hasPrefix("$") && trimmed.hasSuffix("$") && !trimmed.hasPrefix("$$") && trimmed.count > 2 {
+            let inner = String(trimmed.dropFirst(1).dropLast(1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty && !inner.contains("$") && isComplexLatex(inner) {
+                return (inner, false)
+            }
+        }
+        if trimmed.hasPrefix("\\(") && trimmed.hasSuffix("\\)") && trimmed.count > 4 {
+            let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty && isComplexLatex(inner) {
+                return (inner, false)
+            }
+        }
+        return nil
+    }
+
+    private static func makeMathBlock(_ latex: String) -> BandBlock {
+        let trimmed = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BandBlock(
+            kind: .math,
+            text: normalizeFormulasForBand(trimmed),
+            latex: trimmed,
+            assetId: latexAssetID(for: trimmed)
+        )
+    }
+
     // MARK: - Formula & Glyph Normalization for Vela Band Fonts
     public static func normalizeFormulasForBand(_ input: String) -> String {
         var text = input
 
-        // Convert LaTeX \frac{a}{b} / \dfrac{a}{b} -> a/b
-        text = replacing(text, pattern: #"\\d?frac\{([^{}]+)\}\{([^{}]+)\}"#, with: "$1/$2")
+        // Clean sizing & spacing commands
+        text = replacing(text, pattern: #"\\(left|right|displaystyle|textstyle|qquad|quad)\b"#, with: " ")
+        text = replacing(text, pattern: #"\\[,;:!]"#, with: " ")
 
-        // Common LaTeX operators & Greek letters
+        // Convert LaTeX \frac{a}{b} / \dfrac{a}{b} / \tfrac{a}{b} -> a/b (2 passes for simple nesting)
+        for _ in 0..<2 {
+            text = replacing(text, pattern: #"\\[dtc]?frac\{([^{}]+)\}\{([^{}]+)\}"#, with: "$1/$2")
+        }
+        // Convert \sqrt[n]{x} and \sqrt{x}
+        text = replacing(text, pattern: #"\\sqrt\[([^\]]+)\]\{([^{}]+)\}"#, with: "$1√($2)")
+        text = replacing(text, pattern: #"\\sqrt\{([^{}]+)\}"#, with: "√($1)")
+        // Strip wrappers \text{}, \mathrm{}, \mathbf{}, \vec{}, \overline{}
+        text = replacing(text, pattern: #"\\(?:text|mathrm|mathbf|mathit|mathbb|mathcal|vec|overrightarrow|overline|underline|hat|bar)\{([^{}]*)\}"#, with: "$1")
+
+        // Common LaTeX operators, calculus, sets & Greek letters
         let latexReplacements: [(String, String)] = [
-            (#"\\rightarrow"#, "→"),
-            (#"\\leftarrow"#, "←"),
+            (#"\\Longleftrightarrow|\\Leftrightarrow|\\iff\b"#, "⇔"),
+            (#"\\Longrightarrow|\\Rightarrow|\\implies\b"#, "⇒"),
+            (#"\\Longleftarrow|\\Leftarrow"#, "⇐"),
+            (#"\\longrightarrow|\\rightarrow|\\to\b"#, "→"),
+            (#"\\longleftarrow|\\leftarrow"#, "←"),
             (#"\\leftrightarrow"#, "↔"),
-            (#"\\Rightarrow"#, "⇒"),
-            (#"\\to\b"#, "→"),
+            (#"\\mapsto\b"#, "↦"),
             (#"\\times\b"#, "×"),
+            (#"\\div\b"#, "÷"),
             (#"\\cdot\b"#, "·"),
             (#"\\pm\b"#, "±"),
+            (#"\\mp\b"#, "∓"),
             (#"\\leq?\b"#, "≤"),
             (#"\\geq?\b"#, "≥"),
             (#"\\neq?\b"#, "≠"),
             (#"\\approx\b"#, "≈"),
+            (#"\\equiv\b"#, "≡"),
             (#"\\infty\b"#, "∞"),
+            (#"\\int\b"#, "∫"),
+            (#"\\sum\b"#, "∑"),
+            (#"\\prod\b"#, "∏"),
+            (#"\\in\b"#, "∈"),
+            (#"\\notin\b"#, "∉"),
+            (#"\\subseteq\b"#, "⊆"),
+            (#"\\subset\b"#, "⊂"),
+            (#"\\cup\b"#, "∪"),
+            (#"\\cap\b"#, "∩"),
+            (#"\\forall\b"#, "∀"),
+            (#"\\exists\b"#, "∃"),
+            (#"\\emptyset|\\varnothing"#, "∅"),
+            (#"\\perp\b"#, "⊥"),
+            (#"\\parallel\b"#, "∥"),
+            (#"\\angle\b"#, "∠"),
+            (#"\\degree|\^\\circ|\^\{\\circ\}"#, "°"),
             (#"\\pi\b"#, "π"),
+            (#"\\Pi\b"#, "Π"),
             (#"\\omega\b"#, "ω"),
             (#"\\Omega\b"#, "Ω"),
             (#"\\alpha\b"#, "α"),
             (#"\\beta\b"#, "β"),
             (#"\\gamma\b"#, "γ"),
+            (#"\\Gamma\b"#, "Γ"),
             (#"\\delta\b"#, "δ"),
             (#"\\Delta\b"#, "Δ"),
+            (#"\\varepsilon|\\epsilon"#, "ε"),
             (#"\\lambda\b"#, "λ"),
+            (#"\\Lambda\b"#, "Λ"),
             (#"\\mu\b"#, "μ"),
-            (#"\\phi\b"#, "φ"),
+            (#"\\rho\b"#, "ρ"),
+            (#"\\sigma\b"#, "σ"),
+            (#"\\Sigma\b"#, "Σ"),
+            (#"\\tau\b"#, "τ"),
+            (#"\\varphi|\\phi"#, "φ"),
+            (#"\\Phi\b"#, "Φ"),
             (#"\\theta\b"#, "θ"),
-            (#"\\text\{([^{}]*)\}"#, "$1"),
-            (#"\\mathrm\{([^{}]*)\}"#, "$1")
+            (#"\\Theta\b"#, "Θ"),
+            (#"\\eta\b"#, "η"),
+            (#"\\psi\b"#, "ψ"),
+            (#"\\Psi\b"#, "Ψ"),
+            (#"\\(lim|sin|cos|tan|cot|sec|csc|ln|log|exp|max|min|det)\b"#, "$1")
         ]
         for (pattern, repl) in latexReplacements {
             text = replacing(text, pattern: pattern, with: repl)
@@ -222,14 +380,19 @@ public enum TextProcessor {
         // Convert subscripts F_{1} / F_1 / G_P -> F1 / GP
         text = replacing(text, pattern: #"([A-Za-z])_\{([A-Za-z0-9]+)\}"#, with: "$1$2")
         text = replacing(text, pattern: #"([A-Za-z])_([A-Za-z0-9])"#, with: "$1$2")
-        // Convert simple superscripts x^{2} / x^2 -> x² / x³
+        // Convert common superscripts x^{2} / x^2 -> x² / x³ / xⁿ
+        text = replacing(text, pattern: #"\^\{0\}|\^0\b"#, with: "⁰")
+        text = replacing(text, pattern: #"\^\{1\}|\^1\b"#, with: "¹")
         text = replacing(text, pattern: #"\^\{2\}|\^2\b"#, with: "²")
         text = replacing(text, pattern: #"\^\{3\}|\^3\b"#, with: "³")
+        text = replacing(text, pattern: #"\^\{n\}|\^n\b"#, with: "ⁿ")
         text = replacing(text, pattern: #"\^\{([^{}]+)\}"#, with: "^$1")
 
-        // Strip inline/display math $...$ wrappers (only when paired cleanly)
+        // Strip inline/display math wrappers ($$...$$, $...$, \[...\], \(...\))
         text = replacing(text, pattern: #"\$\$([^$]+)\$\$"#, with: "$1")
         text = replacing(text, pattern: #"(?<!\\)\$([^$\n]+)\$(?!\d)"#, with: "$1")
+        text = replacing(text, pattern: #"\\\[([\s\S]+?)\\\]"#, with: "$1")
+        text = replacing(text, pattern: #"\\\((.+?)\\\)"#, with: "$1")
 
         // Replace Unicode symbols frequently missing in Xiaomi Vela system fonts
         let glyphMap: [(String, String)] = [
@@ -248,6 +411,8 @@ public enum TextProcessor {
             text = text.replacingOccurrences(of: src, with: dst)
         }
 
+        // Clean extra spaces created by LaTeX command removal
+        text = replacing(text, pattern: #"[ \t]{2,}"#, with: " ").trimmingCharacters(in: .whitespaces)
         return text
     }
 
@@ -321,7 +486,11 @@ public enum TextProcessor {
     }
 
     // MARK: - Compile Markdown -> Pre-compiled Lightweight BandBlock AST
-    public static func parseMarkdownBlocks(_ input: String, maxParagraphChars: Int = 180) -> [BandBlock] {
+    public static func parseMarkdownBlocks(
+        _ input: String,
+        maxParagraphChars: Int = 180,
+        renderLatexImages: Bool = true
+    ) -> [BandBlock] {
         var text = input
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -343,6 +512,77 @@ public enum TextProcessor {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
 
             if trimmed.isEmpty {
+                idx += 1
+                continue
+            }
+
+            // 0. Multi-line or single-line Display LaTeX Block ($$...$$ or \[...\])
+            if trimmed == "$$" || (trimmed.hasPrefix("$$") && !trimmed.dropFirst(2).contains("$$")) {
+                let firstPart = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                idx += 1
+                var mathLines: [String] = firstPart.isEmpty ? [] : [firstPart]
+                while idx < lines.count {
+                    let curTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if curTrimmed == "$$" {
+                        idx += 1
+                        break
+                    }
+                    if curTrimmed.hasSuffix("$$") {
+                        let tail = String(curTrimmed.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                        if !tail.isEmpty { mathLines.append(tail) }
+                        idx += 1
+                        break
+                    }
+                    mathLines.append(lines[idx])
+                    idx += 1
+                }
+                let latex = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !latex.isEmpty {
+                    if renderLatexImages {
+                        blocks.append(makeMathBlock(latex))
+                    } else {
+                        blocks.append(BandBlock(kind: .code, text: normalizeFormulasForBand(latex)))
+                    }
+                }
+                continue
+            }
+
+            if trimmed == "\\[" || (trimmed.hasPrefix("\\[") && !trimmed.contains("\\]")) {
+                let firstPart = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                idx += 1
+                var mathLines: [String] = firstPart.isEmpty ? [] : [firstPart]
+                while idx < lines.count {
+                    let curTrimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+                    if curTrimmed == "\\]" {
+                        idx += 1
+                        break
+                    }
+                    if curTrimmed.hasSuffix("\\]") {
+                        let tail = String(curTrimmed.dropLast(2)).trimmingCharacters(in: .whitespaces)
+                        if !tail.isEmpty { mathLines.append(tail) }
+                        idx += 1
+                        break
+                    }
+                    mathLines.append(lines[idx])
+                    idx += 1
+                }
+                let latex = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !latex.isEmpty {
+                    if renderLatexImages {
+                        blocks.append(makeMathBlock(latex))
+                    } else {
+                        blocks.append(BandBlock(kind: .code, text: normalizeFormulasForBand(latex)))
+                    }
+                }
+                continue
+            }
+
+            if let standalone = standaloneLatexExpression(from: trimmed) {
+                if renderLatexImages {
+                    blocks.append(makeMathBlock(standalone.latex))
+                } else {
+                    blocks.append(BandBlock(kind: .code, text: normalizeFormulasForBand(standalone.latex)))
+                }
                 idx += 1
                 continue
             }
@@ -446,6 +686,11 @@ public enum TextProcessor {
                         blocks.append(BandBlock(kind: .quote, text: clean))
                     }
                 }
+                if renderLatexImages {
+                    for expr in extractComplexInlineLatex(from: innerRaw) {
+                        blocks.append(makeMathBlock(expr))
+                    }
+                }
                 idx += 1
                 continue
             }
@@ -485,6 +730,11 @@ public enum TextProcessor {
                         blocks.append(BandBlock(kind: .li, text: clean, marker: marker, indent: indentLevel))
                     }
                 }
+                if renderLatexImages {
+                    for expr in extractComplexInlineLatex(from: rawBody) {
+                        blocks.append(makeMathBlock(expr))
+                    }
+                }
                 idx += 1
                 continue
             }
@@ -499,6 +749,11 @@ public enum TextProcessor {
                     let clean = cleanInlineMarkdown(rawBody)
                     if !clean.isEmpty {
                         blocks.append(BandBlock(kind: .li, text: clean, marker: marker, indent: indentLevel))
+                    }
+                }
+                if renderLatexImages {
+                    for expr in extractComplexInlineLatex(from: rawBody) {
+                        blocks.append(makeMathBlock(expr))
                     }
                 }
                 idx += 1
@@ -523,6 +778,11 @@ public enum TextProcessor {
                 for (ci, piece) in chunks.enumerated() {
                     blocks.append(BandBlock(kind: .p, text: piece, label: ci == 0 ? split.label : ""))
                 }
+                if renderLatexImages {
+                    for expr in extractComplexInlineLatex(from: trimmed) {
+                        blocks.append(makeMathBlock(expr))
+                    }
+                }
                 idx += 1
                 continue
             }
@@ -535,6 +795,11 @@ public enum TextProcessor {
                     : splitLongLine(clean, maxChars: maxParagraphChars)
                 for piece in chunks {
                     blocks.append(BandBlock(kind: .p, text: piece))
+                }
+            }
+            if renderLatexImages {
+                for expr in extractComplexInlineLatex(from: trimmed) {
+                    blocks.append(makeMathBlock(expr))
                 }
             }
             idx += 1
@@ -571,7 +836,7 @@ public enum TextProcessor {
 
         switch mode {
         case .markdown:
-            blocks = parseMarkdownBlocks(note.rawContent)
+            blocks = parseMarkdownBlocks(note.rawContent, renderLatexImages: note.effectiveRenderLatexImages)
             paragraphs = blocks.flatMap { block -> [String] in
                 let fb = block.plainFallbackText
                 return fb.isEmpty ? [] : [fb]
@@ -579,7 +844,7 @@ public enum TextProcessor {
             bodyObj = [
                 "v": 2,
                 "id": note.id,
-                "b": blocks.map { $0.toJSONObject() }
+                "b": blocks.map { $0.toJSONObject(allowMathImage: true) }
             ]
         case .cleanPlain:
             let cleaned = cleanMarkdown(note.rawContent)
@@ -594,7 +859,12 @@ public enum TextProcessor {
 
         let bodyData = (try? JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])) ?? Data("{\"p\":[]}".utf8)
 
-        let contentHash = shortHash(bodyData)
+        let latexSeed = blocks
+            .filter { $0.kind == .math }
+            .map { $0.assetId }
+            .joined(separator: ",")
+        let hashInput = latexSeed.isEmpty ? bodyData : (bodyData + Data(("|" + latexSeed).utf8))
+        let contentHash = shortHash(hashInput)
         let metaSeed = "\(title)|\(tag)|\(pin)|\(contentHash)"
         let fullHash = shortHash(Data(metaSeed.utf8))
         let charCount = blocks.reduce(0) { $0 + $1.approxCharCount }
@@ -612,6 +882,28 @@ public enum TextProcessor {
             charCount: charCount,
             bodyJsonData: bodyData
         )
+    }
+
+    public static func encodeBodyJSON(
+        for item: PreparedBandNote,
+        renderedDimensions: [String: (width: Int, height: Int)],
+        allowMathImages: Bool
+    ) -> Data {
+        guard item.renderMode == .markdown else {
+            return item.bodyJsonData
+        }
+        let resolvedBlocks = item.blocks.map { block -> BandBlock in
+            guard block.kind == .math, allowMathImages, let dims = renderedDimensions[block.assetId] else {
+                return block
+            }
+            return block.withRenderedImage(width: dims.width, height: dims.height)
+        }
+        let bodyObj: [String: Any] = [
+            "v": 2,
+            "id": item.id,
+            "b": resolvedBlocks.map { $0.toJSONObject(allowMathImage: allowMathImages) }
+        ]
+        return (try? JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])) ?? item.bodyJsonData
     }
 
     public static func encodeLegacyPlainBodyJSON(for item: PreparedBandNote) -> Data {

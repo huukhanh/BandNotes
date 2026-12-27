@@ -26,7 +26,7 @@ public enum BandRenderMode: String, Codable, CaseIterable, Identifiable, Sendabl
     public var descriptionText: String {
         switch self {
         case .markdown:
-            return "Giữ tiêu đề màu, danh sách, checklist, trích dẫn, khung công thức và bảng cuộn ngang trên Band."
+            return "Giữ tiêu đề màu, danh sách, checklist, trích dẫn, bảng cuộn ngang và công thức LaTeX chuẩn trên Band."
         case .cleanPlain:
             return "Gỡ toàn bộ ký tự Markdown thành văn bản thuần gọn nhẹ (vẫn giữ bản gốc trên iPhone)."
         case .rawPlain:
@@ -46,6 +46,7 @@ public struct BandBlock: Equatable, Sendable {
         case todo
         case quote
         case code
+        case math
         case table
         case hr
     }
@@ -59,6 +60,10 @@ public struct BandBlock: Equatable, Sendable {
     public let headers: [String]
     public let rows: [[String]]
     public let colWidths: [Int]
+    public let latex: String
+    public let assetId: String
+    public let imageWidth: Int
+    public let imageHeight: Int
 
     public init(
         kind: Kind,
@@ -69,7 +74,11 @@ public struct BandBlock: Equatable, Sendable {
         checked: Bool = false,
         headers: [String] = [],
         rows: [[String]] = [],
-        colWidths: [Int] = []
+        colWidths: [Int] = [],
+        latex: String = "",
+        assetId: String = "",
+        imageWidth: Int = 0,
+        imageHeight: Int = 0
     ) {
         self.kind = kind
         self.text = text
@@ -80,17 +89,47 @@ public struct BandBlock: Equatable, Sendable {
         self.headers = headers
         self.rows = rows
         self.colWidths = colWidths
+        self.latex = latex
+        self.assetId = assetId
+        self.imageWidth = imageWidth
+        self.imageHeight = imageHeight
+    }
+
+    public func withRenderedImage(width: Int, height: Int) -> BandBlock {
+        BandBlock(
+            kind: kind,
+            text: text,
+            label: label,
+            marker: marker,
+            indent: indent,
+            checked: checked,
+            headers: headers,
+            rows: rows,
+            colWidths: colWidths,
+            latex: latex,
+            assetId: assetId,
+            imageWidth: width,
+            imageHeight: height
+        )
     }
 
     public var totalTableWidth: Int {
         colWidths.reduce(0, +)
     }
 
-    public func toJSONObject() -> [String: Any] {
+    public func toJSONObject(allowMathImage: Bool = true) -> [String: Any] {
+        if kind == .math && (!allowMathImage || assetId.isEmpty || imageWidth <= 0 || imageHeight <= 0) {
+            return ["t": Kind.code.rawValue, "x": text]
+        }
         var obj: [String: Any] = ["t": kind.rawValue]
         switch kind {
         case .h1, .h2, .h3, .bold, .code:
             obj["x"] = text
+        case .math:
+            obj["x"] = text
+            obj["src"] = assetId
+            obj["w"] = imageWidth
+            obj["h"] = imageHeight
         case .p, .quote:
             obj["x"] = text
             if !label.isEmpty { obj["l"] = label }
@@ -158,6 +197,7 @@ public struct NoteItem: Identifiable, Codable, Equatable, Sendable {
     public var syncToBand: Bool
     public var stripMarkdown: Bool
     public var renderMode: BandRenderMode?
+    public var renderLatexImages: Bool?
     public var updatedAt: Date
 
     public init(
@@ -169,6 +209,7 @@ public struct NoteItem: Identifiable, Codable, Equatable, Sendable {
         syncToBand: Bool = true,
         stripMarkdown: Bool = true,
         renderMode: BandRenderMode? = nil,
+        renderLatexImages: Bool? = nil,
         updatedAt: Date = Date()
     ) {
         self.id = id
@@ -179,7 +220,13 @@ public struct NoteItem: Identifiable, Codable, Equatable, Sendable {
         self.syncToBand = syncToBand
         self.stripMarkdown = stripMarkdown
         self.renderMode = renderMode
+        self.renderLatexImages = renderLatexImages
         self.updatedAt = updatedAt
+    }
+
+    public var effectiveRenderLatexImages: Bool {
+        get { renderLatexImages ?? true }
+        set { renderLatexImages = newValue }
     }
 
     public var effectiveRenderMode: BandRenderMode {

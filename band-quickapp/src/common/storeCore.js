@@ -2,12 +2,18 @@
 
 export const NOTES_DIR = 'internal://files/notes'
 export const INDEX_STORAGE_KEY = 'bandnotes_index_v1'
+export const ASSETS_STORAGE_KEY = 'bandnotes_assets_v1'
 export const PREFS_STORAGE_KEY = 'bandnotes_prefs_v1'
 export const STATUS_STORAGE_KEY = 'bandnotes_sync_status_v1'
 
 export function noteFileUri(id) {
   const safeId = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '_')
   return `${NOTES_DIR}/${safeId}.json`
+}
+
+export function assetFileUri(assetId) {
+  const safeId = String(assetId || '').replace(/[^a-zA-Z0-9_-]/g, '_')
+  return `${NOTES_DIR}/${safeId}.png`
 }
 
 export function sortNotes(list) {
@@ -177,6 +183,24 @@ export function normalizeReaderBlocks(doc) {
           wide: totalW > 174 ? 1 : 0,
           hc,
           rc
+        })
+        continue
+      }
+
+      if (t === 'math') {
+        const srcId = String(raw.src || '').replace(/[^a-zA-Z0-9_-]/g, '')
+        const wVal = Number(raw.w || 0)
+        const hVal = Number(raw.h || 0)
+        const hasImg = srcId.length > 0 && wVal > 0 && hVal > 0
+        const safeW = hasImg ? Math.max(44, Math.min(620, Math.round(wVal))) : 160
+        const safeH = hasImg ? Math.max(24, Math.min(240, Math.round(hVal))) : 40
+        out.push({
+          t: 'math',
+          x: String(raw.x !== undefined ? raw.x : ''),
+          img: hasImg ? assetFileUri(srcId) : '',
+          w: safeW,
+          h: safeH,
+          wide: hasImg && safeW > 170 ? 1 : 0
         })
         continue
       }

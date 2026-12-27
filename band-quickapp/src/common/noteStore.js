@@ -3,9 +3,11 @@ import file from '@system.file'
 import {
   NOTES_DIR,
   INDEX_STORAGE_KEY,
+  ASSETS_STORAGE_KEY,
   PREFS_STORAGE_KEY,
   STATUS_STORAGE_KEY,
   noteFileUri,
+  assetFileUri,
   sortNotes,
   upsertIndexEntry,
   removeIndexEntry,
@@ -250,6 +252,97 @@ export function deleteNoteDocument(id) {
   })
 }
 
+export function loadAssetIndex() {
+  return new Promise(resolve => {
+    storage.get({
+      key: ASSETS_STORAGE_KEY,
+      default: '[]',
+      success: raw => {
+        try {
+          const parsed = JSON.parse(raw || '[]')
+          resolve(Array.isArray(parsed) ? parsed.map(x => String(x)) : [])
+        } catch (e) {
+          resolve([])
+        }
+      },
+      fail: () => resolve([])
+    })
+  })
+}
+
+export function saveAssetIndex(ids) {
+  const unique = []
+  const seen = {}
+  const arr = Array.isArray(ids) ? ids : []
+  for (let i = 0; i < arr.length; i++) {
+    const id = String(arr[i] || '').replace(/[^a-zA-Z0-9_-]/g, '')
+    if (id && !seen[id]) {
+      seen[id] = true
+      unique.push(id)
+    }
+  }
+  return new Promise(resolve => {
+    storage.set({
+      key: ASSETS_STORAGE_KEY,
+      value: JSON.stringify(unique),
+      success: () => resolve(unique),
+      fail: () => resolve(unique)
+    })
+  })
+}
+
+export function saveAssetBinary(assetId, rawBytes) {
+  const safeId = String(assetId || '').replace(/[^a-zA-Z0-9_-]/g, '')
+  if (!safeId || !rawBytes || rawBytes.byteLength === 0) {
+    return Promise.reject(new Error('invalid_asset'))
+  }
+  const uri = assetFileUri(safeId)
+  return ensureNotesDir().then(() => {
+    return new Promise((resolve, reject) => {
+      file.writeArrayBuffer({
+        uri,
+        buffer: rawBytes,
+        success: () => resolve(rawBytes.byteLength),
+        fail: (data, code) => reject(new Error(`writeArrayBuffer failed (${code})`))
+      })
+    })
+  }).then(() => {
+    return loadAssetIndex().then(ids => {
+      if (ids.indexOf(safeId) === -1) {
+        ids.push(safeId)
+      }
+      return saveAssetIndex(ids)
+    })
+  })
+}
+
+export function pruneAssets(keepIds) {
+  const keepMap = {}
+  const arr = Array.isArray(keepIds) ? keepIds : []
+  for (let i = 0; i < arr.length; i++) {
+    keepMap[String(arr[i])] = true
+  }
+  return loadAssetIndex().then(existing => {
+    const kept = []
+    const toDelete = []
+    for (let i = 0; i < existing.length; i++) {
+      if (keepMap[existing[i]]) {
+        kept.push(existing[i])
+      } else {
+        toDelete.push(existing[i])
+      }
+    }
+    const tasks = toDelete.map(id => new Promise(resolve => {
+      file.delete({
+        uri: assetFileUri(id),
+        success: () => resolve(true),
+        fail: () => resolve(true)
+      })
+    }))
+    return Promise.all(tasks).then(() => saveAssetIndex(kept))
+  })
+}
+
 export function clearAllNotes() {
   return loadIndex().then(index => {
     const tasks = index.map(item => new Promise(resolve => {
@@ -259,6 +352,6 @@ export function clearAllNotes() {
         fail: () => resolve(true)
       })
     }))
-    return Promise.all(tasks).then(() => saveIndex([]))
+    return Promise.all(tasks).then(() => pruneAssets([])).then(() => saveIndex([]))
   })
 }

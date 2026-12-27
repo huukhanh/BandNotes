@@ -108,7 +108,17 @@ public struct NoteEditorView: View {
                         Text(mode.displayName).tag(mode)
                     }
                 }
-                Text(draft.effectiveRenderMode.descriptionText)
+                if draft.effectiveRenderMode == .markdown {
+                    Toggle(isOn: Binding(
+                        get: { draft.effectiveRenderLatexImages },
+                        set: { draft.effectiveRenderLatexImages = $0 }
+                    )) {
+                        Label("Công thức LaTeX chuẩn (PNG)", systemImage: "function")
+                    }
+                }
+                Text(draft.effectiveRenderMode == .markdown && draft.effectiveRenderLatexImages
+                     ? "Công thức ngắn ($x^2$, $F_1$) hiển thị dạng chữ gọn; công thức khối ($$...$$) và phân số/căn/tích phân phức tạp tự render thành ảnh LaTeX sắc nét có vuốt ngang."
+                     : draft.effectiveRenderMode.descriptionText)
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

@@ -93,14 +93,32 @@ public final class BandSyncEngine: ObservableObject {
 
         let bandVersion = (manifestResp?["version"] as? String) ?? "1.0.0"
         let bandSupportsBlocks = Self.supportsBlockMarkdown(version: bandVersion)
+        let bandSupportsLatexImages = Self.supportsLatexImages(version: bandVersion)
         if !bandSupportsBlocks {
-            ble.log("QuickApp trên đồng hồ đang ở v\(bandVersion) (chưa hỗ trợ Markdown Block) — gửi tạm dạng văn bản phẳng. Hãy cập nhật BandNotes.rpk v1.1.0 để xem định dạng Markdown đẹp!")
+            ble.log("QuickApp trên đồng hồ đang ở v\(bandVersion) (chưa hỗ trợ Markdown Block) — gửi tạm dạng văn bản phẳng. Hãy cập nhật BandNotes.rpk v1.4.0 để xem định dạng Markdown & LaTeX đẹp!")
+        } else if !bandSupportsLatexImages {
+            ble.log("QuickApp trên đồng hồ đang ở v\(bandVersion) (chưa hỗ trợ ảnh LaTeX) — gửi tạm công thức dạng chữ. Hãy cập nhật BandNotes.rpk v1.4.0 để xem LaTeX chuẩn!")
         }
 
+        let existingBandAssets = Set((manifestResp?["assets"] as? [String]) ?? [])
         let bandEntries = parseManifestEntries(from: manifestResp)
         let plan = Self.computeDeltaPlan(phoneNotes: notes, bandManifest: bandEntries)
 
-        if plan.isEmpty {
+        // Check if any already-synced note references a LaTeX PNG missing from Band
+        let allActivePrepared = notes.filter(\.syncToBand).map { TextProcessor.prepareForBand(note: $0) }
+        var requiredLatexMap: [String: String] = [:]
+        if bandSupportsLatexImages {
+            for item in allActivePrepared {
+                for block in item.blocks where block.kind == .math && !block.assetId.isEmpty && !block.latex.isEmpty {
+                    requiredLatexMap[block.assetId] = block.latex
+                }
+            }
+        }
+        let missingAssetsToUpload = bandSupportsLatexImages
+            ? requiredLatexMap.keys.filter { !existingBandAssets.contains($0) }.sorted()
+            : []
+
+        if plan.isEmpty && missingAssetsToUpload.isEmpty {
             progress = 1.0
             lastSyncedAt = Date()
             let msg = "Đã đồng bộ đầy đủ (không có thay đổi)."
@@ -110,10 +128,36 @@ public final class BandSyncEngine: ObservableObject {
             return msg
         }
 
-        ble.log("Delta Sync: +\(plan.toUpload.count) tải lên, ~\(plan.toUpdateMeta.count) cập nhật nhãn/ghim, -\(plan.toDeleteIDs.count) xóa.")
+        ble.log("Delta Sync: +\(plan.toUpload.count) tải lên, ~\(plan.toUpdateMeta.count) cập nhật nhãn/ghim, -\(plan.toDeleteIDs.count) xóa, +\(missingAssetsToUpload.count) ảnh LaTeX.")
 
-        let totalOps = plan.totalOperations
+        let totalOps = max(1, plan.totalOperations + missingAssetsToUpload.count)
         var completedOps = 0
+
+        // 0. Render & upload missing LaTeX PNG assets first so reader.ux immediately finds them
+        var renderedDimensions: [String: (width: Int, height: Int)] = [:]
+        if bandSupportsLatexImages {
+            let neededForUploadNotes = Set(
+                plan.toUpload.flatMap { $0.blocks }
+                    .filter { $0.kind == .math && !$0.assetId.isEmpty }
+                    .map(\.assetId)
+            )
+            let idsToRender = Set(missingAssetsToUpload).union(neededForUploadNotes).sorted()
+            for assetId in idsToRender {
+                guard let latex = requiredLatexMap[assetId] else { continue }
+                statusText = "Đang render công thức LaTeX..."
+                if let asset = await LatexImageRenderer.shared.render(latex: latex, assetId: assetId) {
+                    renderedDimensions[assetId] = (asset.width, asset.height)
+                    if !existingBandAssets.contains(assetId) {
+                        statusText = "Đang gửi ảnh LaTeX (\(asset.pngData.count / 1024 + 1) KB)..."
+                        try await uploadLatexAsset(asset, ble: ble)
+                        completedOps += 1
+                        progress = Double(completedOps) / Double(totalOps)
+                    }
+                } else {
+                    ble.log("Cảnh báo: không render được LaTeX (\(assetId)) — dùng văn bản dự phòng.")
+                }
+            }
+        }
 
         // 1. Delete notes removed or toggled off on iPhone
         for id in plan.toDeleteIDs {
@@ -147,9 +191,27 @@ public final class BandSyncEngine: ObservableObject {
         // 3. Upload new or content-modified notes in 512-char Base64 chunks (55ms pacing)
         for item in plan.toUpload {
             statusText = "Đang gửi: \(item.title)"
-            try await uploadDocument(item, supportsBlocks: bandSupportsBlocks, ble: ble)
+            try await uploadDocument(
+                item,
+                supportsBlocks: bandSupportsBlocks,
+                supportsLatexImages: bandSupportsLatexImages,
+                renderedDimensions: renderedDimensions,
+                ble: ble
+            )
             completedOps += 1
             progress = Double(completedOps) / Double(totalOps)
+        }
+
+        // 4. Garbage-collect orphaned LaTeX PNGs on Band
+        if bandSupportsLatexImages && !existingBandAssets.isEmpty {
+            let keepList = Array(requiredLatexMap.keys).sorted()
+            if existingBandAssets.contains(where: { requiredLatexMap[$0] == nil }) {
+                _ = try? await ble.sendInterconnectJSON(
+                    ["cmd": "asset_gc", "keep": keepList],
+                    expectingCmd: "asset_gc_done",
+                    timeoutSeconds: 3.0
+                )
+            }
         }
 
         _ = try? await ble.sendInterconnectJSON(
@@ -159,7 +221,8 @@ public final class BandSyncEngine: ObservableObject {
         )
 
         lastSyncedAt = Date()
-        let summary = "Xong: \(plan.toUpload.count) mới/sửa, \(plan.toUpdateMeta.count) cập nhật nhãn, \(plan.toDeleteIDs.count) xóa."
+        let imgSuffix = missingAssetsToUpload.isEmpty ? "" : ", \(missingAssetsToUpload.count) công thức LaTeX"
+        let summary = "Xong: \(plan.toUpload.count) mới/sửa, \(plan.toUpdateMeta.count) cập nhật nhãn, \(plan.toDeleteIDs.count) xóa\(imgSuffix)."
         statusText = summary
         lastSummary = summary
         ble.log(summary)
@@ -173,10 +236,70 @@ public final class BandSyncEngine: ObservableObject {
         return parts[0] == 1 && parts[1] >= 1
     }
 
-    private func uploadDocument(_ item: PreparedBandNote, supportsBlocks: Bool, ble: MiBandBLEManager) async throws {
-        let payloadData = supportsBlocks
-            ? item.bodyJsonData
-            : TextProcessor.encodeLegacyPlainBodyJSON(for: item)
+    nonisolated public static func supportsLatexImages(version: String) -> Bool {
+        let parts = version.split(separator: ".").compactMap { Int($0) }
+        guard parts.count >= 2 else { return false }
+        if parts[0] > 1 { return true }
+        return parts[0] == 1 && parts[1] >= 4
+    }
+
+    private func uploadLatexAsset(_ asset: RenderedLatexAsset, ble: MiBandBLEManager) async throws {
+        let base64 = asset.pngData.base64EncodedString()
+        let chunks = splitString(base64, size: Self.chunkBase64Length)
+
+        _ = try await ble.sendInterconnectJSON([
+            "cmd": "asset_start",
+            "id": asset.assetId,
+            "totalChunks": chunks.count,
+            "totalBytes": asset.pngData.count
+        ], expectingCmd: "asset_ready", timeoutSeconds: 3.0)
+
+        for (index, piece) in chunks.enumerated() {
+            _ = try await ble.sendInterconnectJSON([
+                "cmd": "asset_chunk",
+                "id": asset.assetId,
+                "index": index,
+                "data": piece
+            ], expectingCmd: nil)
+            try await Task.sleep(nanoseconds: Self.chunkDelayNanoseconds)
+        }
+
+        let resultTask = Task {
+            try await ble.waitForInterconnectJSON(timeoutSeconds: 5.0) { json in
+                let cmd = json["cmd"] as? String
+                let id = json["id"] as? String
+                return id == asset.assetId && (cmd == "asset_done" || cmd == "asset_error")
+            }
+        }
+        _ = try await ble.sendInterconnectJSON(
+            ["cmd": "asset_commit", "id": asset.assetId],
+            expectingCmd: nil
+        )
+        let result = try await resultTask.value
+        if (result["cmd"] as? String) == "asset_error" {
+            let reason = (result["reason"] as? String) ?? "unknown"
+            throw MiWearProtocolError.interconnectFailed("Band lưu ảnh LaTeX \(asset.assetId) thất bại: \(reason)")
+        }
+        ble.log("Đã gửi ảnh LaTeX \(asset.assetId) (\(asset.width)×\(asset.height), \(asset.pngData.count)B, \(chunks.count) gói).")
+    }
+
+    private func uploadDocument(
+        _ item: PreparedBandNote,
+        supportsBlocks: Bool,
+        supportsLatexImages: Bool,
+        renderedDimensions: [String: (width: Int, height: Int)],
+        ble: MiBandBLEManager
+    ) async throws {
+        let payloadData: Data
+        if supportsBlocks {
+            payloadData = TextProcessor.encodeBodyJSON(
+                for: item,
+                renderedDimensions: renderedDimensions,
+                allowMathImages: supportsLatexImages
+            )
+        } else {
+            payloadData = TextProcessor.encodeLegacyPlainBodyJSON(for: item)
+        }
         let base64 = payloadData.base64EncodedString()
         let chunks = splitString(base64, size: Self.chunkBase64Length)
         let combinedHash = TextProcessor.encodeCombinedHash(item)
