@@ -15,18 +15,20 @@ public struct RenderedLatexAsset: Sendable {
 }
 
 /// Offline KaTeX -> crisp high-contrast PNG renderer for Xiaomi Vela wearables.
-/// Uses a single reusable hidden WKWebView backed by bundled `katex.min.js`, `katex-ios.min.css`,
-/// and `.woff2` fonts (100% offline, zero external requests), with both RAM and disk caching.
+/// Uses native ObjC WebKit APIs (`evaluateJavaScript(_:completionHandler:)`, `WKScriptMessageHandler`,
+/// `takeSnapshot(with:completionHandler:)`) to avoid linking `libswiftWebKit.dylib` (fixes Xcode 16 / iOS 18.5+ dyld crash).
 @MainActor
-public final class LatexImageRenderer: NSObject, WKNavigationDelegate {
+public final class LatexImageRenderer: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     public static let shared = LatexImageRenderer()
 
     private static let maxCanvasWidth: CGFloat = 620
     private static let maxCanvasHeight: CGFloat = 240
     private static let cacheVersion = "v1"
+    private static let messageHandlerName = "bandLatex"
 
     private var webView: WKWebView?
     private var loadContinuation: CheckedContinuation<Void, Error>?
+    private var renderContinuation: CheckedContinuation<CGSize, Error>?
     private var isPageLoaded = false
     private var memoryCache: [String: RenderedLatexAsset] = [:]
     private let cacheDir: URL
@@ -65,38 +67,22 @@ public final class LatexImageRenderer: NSObject, WKNavigationDelegate {
 
             let encodedArg = try JSONSerialization.data(withJSONObject: [trimmed], options: [])
             guard let argArrayJSON = String(data: encodedArg, encoding: .utf8) else { return nil }
-            let js = "window.__bandRender(\(argArrayJSON)[0]);"
+            let js = "window.__bandRenderAsync(\(argArrayJSON)[0]);"
 
-            let rawResult = try await wv.evaluateJavaScript(js)
-            guard let dict = rawResult as? [String: Any],
-                  let w = (dict["w"] as? NSNumber)?.doubleValue,
-                  let h = (dict["h"] as? NSNumber)?.doubleValue,
-                  w >= 4, h >= 4 else {
+            let measuredSize = try await renderAndMeasureInWebView(wv, js: js)
+            guard measuredSize.width >= 4, measuredSize.height >= 4 else {
                 return nil
             }
 
-            // Wait for KaTeX webfonts + 2 layout frames so glyphs are guaranteed painted
-            _ = try? await wv.callAsyncJavaScript(
-                "await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); return true;",
-                arguments: [:],
-                in: nil,
-                contentWorld: .page
-            )
-
-            // Re-measure #stage (which already includes 8px padding on all sides) after fonts settle
-            let settledResult = (try? await wv.evaluateJavaScript("window.__bandMeasure();")) as? [String: Any]
-            let finalW = max(w, (settledResult?["w"] as? NSNumber)?.doubleValue ?? w)
-            let finalH = max(h, (settledResult?["h"] as? NSNumber)?.doubleValue ?? h)
-
-            let cropW = min(Self.maxCanvasWidth, max(44, ceil(CGFloat(finalW))))
-            let cropH = min(Self.maxCanvasHeight, max(28, ceil(CGFloat(finalH))))
+            let cropW = min(Self.maxCanvasWidth, max(44, ceil(measuredSize.width)))
+            let cropH = min(Self.maxCanvasHeight, max(28, ceil(measuredSize.height)))
 
             let config = WKSnapshotConfiguration()
             config.rect = CGRect(x: 0, y: 0, width: cropW, height: cropH)
-            // Render at exact 1:1 physical pixel size so PNG stays ~2-6 KB and sharp on Band OLED
+            // Exact 1:1 physical pixel size so PNG stays ~2-6 KB and sharp on Band OLED
             config.snapshotWidth = NSNumber(value: Double(cropW))
 
-            let snapshot = try await wv.takeSnapshot(configuration: config)
+            let snapshot = try await takeSnapshotCompat(wv, configuration: config)
             guard let pngData = encodeOpaquePNG(snapshot, size: CGSize(width: cropW, height: cropH)) else {
                 return nil
             }
@@ -116,6 +102,33 @@ public final class LatexImageRenderer: NSObject, WKNavigationDelegate {
         }
     }
 
+    private func renderAndMeasureInWebView(_ wv: WKWebView, js: String) async throws -> CGSize {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<CGSize, Error>) in
+            self.renderContinuation?.resume(throwing: CancellationError())
+            self.renderContinuation = cont
+            wv.evaluateJavaScript(js) { [weak self] _, error in
+                if let error {
+                    Task { @MainActor in
+                        self?.renderContinuation?.resume(throwing: error)
+                        self?.renderContinuation = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func takeSnapshotCompat(_ wv: WKWebView, configuration: WKSnapshotConfiguration) async throws -> UIImage {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<UIImage, Error>) in
+            wv.takeSnapshot(with: configuration) { image, error in
+                if let image {
+                    cont.resume(returning: image)
+                } else {
+                    cont.resume(throwing: error ?? NSError(domain: "LatexImageRenderer", code: 2, userInfo: [NSLocalizedDescriptionKey: "takeSnapshot trả về ảnh trống."]))
+                }
+            }
+        }
+    }
+
     private func ensureWebViewReady() async throws {
         if isPageLoaded, webView != nil {
             return
@@ -131,7 +144,11 @@ public final class LatexImageRenderer: NSObject, WKNavigationDelegate {
         }
 
         let baseURL = jsURL.deletingLastPathComponent()
+        let userContent = WKUserContentController()
+        userContent.add(self, name: Self.messageHandlerName)
+
         let config = WKWebViewConfiguration()
+        config.userContentController = userContent
         config.suppressesIncrementalRendering = false
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: Self.maxCanvasWidth + 32, height: Self.maxCanvasHeight + 32), configuration: config)
@@ -187,12 +204,7 @@ public final class LatexImageRenderer: NSObject, WKNavigationDelegate {
         <body>
           <div id="stage"><div id="eq"></div></div>
           <script>
-            window.__bandMeasure = function() {
-              var el = document.getElementById('stage');
-              var r = el.getBoundingClientRect();
-              return { w: Math.ceil(r.width), h: Math.ceil(r.height) };
-            };
-            window.__bandRender = function(latex) {
+            window.__bandRenderAsync = function(latex) {
               var el = document.getElementById('eq');
               el.innerHTML = '';
               try {
@@ -205,7 +217,22 @@ public final class LatexImageRenderer: NSObject, WKNavigationDelegate {
               } catch (e) {
                 el.textContent = latex;
               }
-              return window.__bandMeasure();
+              var finish = function() {
+                requestAnimationFrame(function() {
+                  requestAnimationFrame(function() {
+                    var r = document.getElementById('stage').getBoundingClientRect();
+                    window.webkit.messageHandlers.\(Self.messageHandlerName).postMessage({
+                      w: Math.ceil(r.width),
+                      h: Math.ceil(r.height)
+                    });
+                  });
+                });
+              };
+              if (document.fonts && document.fonts.ready) {
+                document.fonts.ready.then(finish, finish);
+              } else {
+                finish();
+              }
             };
           </script>
         </body>
@@ -217,6 +244,17 @@ public final class LatexImageRenderer: NSObject, WKNavigationDelegate {
             wv.loadHTMLString(html, baseURL: baseURL)
         }
         isPageLoaded = true
+    }
+
+    public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == Self.messageHandlerName,
+              let dict = message.body as? [String: Any],
+              let w = (dict["w"] as? NSNumber)?.doubleValue,
+              let h = (dict["h"] as? NSNumber)?.doubleValue else {
+            return
+        }
+        renderContinuation?.resume(returning: CGSize(width: w, height: h))
+        renderContinuation = nil
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

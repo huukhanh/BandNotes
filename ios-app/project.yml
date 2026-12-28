@@ -18,6 +18,8 @@ targets:
         excludes:
           - "**/*.md"
           - "**/.gitkeep"
+    dependencies:
+      - sdk: WebKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.band11.notes

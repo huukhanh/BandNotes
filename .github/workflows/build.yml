@@ -215,6 +215,7 @@ jobs:
               -project BandNotes.xcodeproj \
               -scheme BandNotes \
               -destination "platform=iOS Simulator,id=$SIM_ID" \
+              IPHONEOS_DEPLOYMENT_TARGET=18.0 \
               CODE_SIGNING_ALLOWED=NO
           else
             echo "No pre-installed iOS Simulator runtime found on runner; running build-for-testing."
